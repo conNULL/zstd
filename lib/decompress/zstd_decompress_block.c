@@ -1258,6 +1258,44 @@ ZSTD_updateFseStateWithDInfo(ZSTD_fseState* DStatePtr, BIT_DStream_t* bitD, U16 
 
 typedef enum { ZSTD_lo_isRegularOffset, ZSTD_lo_isLongOffset=1 } ZSTD_longOffset_e;
 
+/* Reads `nbBits` bits (`0..MaxOff`); like `BIT_readBitsFast`, but allows
+ * `nbBits == 0` without undefined behavior (`ZSTD_resolveOffset` ignores the
+ * unspecified value when `ofBits == 0`). */
+FORCE_INLINE_TEMPLATE size_t
+ZSTD_readOffsetBits(BIT_DStream_t* bitD, U32 nbBits)
+{
+    U32 const regMask = sizeof(bitD->bitContainer) * 8 - 1;
+    size_t const val = (size_t)((bitD->bitContainer << (bitD->bitsConsumed & regMask)) >>
+                                ((0U - nbBits) & regMask));
+    BIT_skipBits(bitD, nbBits);
+    return val;
+}
+
+/* Branchless `cond ? ifTrue : ifFalse`. Clang lowers `?:` to `cmov`/`csel`,
+ * but GCC folds shared-condition `?:` (and `&`/`|`) back into branches. */
+FORCE_INLINE_TEMPLATE size_t
+ZSTD_selectOffset(U32 cond, size_t ifTrue, size_t ifFalse)
+{
+    size_t const mask = (size_t)0 - (size_t)(cond != 0);
+    return ifFalse ^ ((ifFalse ^ ifTrue) & mask);
+}
+
+/* Resolves the match offset and updates repeat-offset history when `ofBits != 1`:
+ * regular offset (`ofBits > 1`) shifts history; `rep0` (`ofBits == 0`) uses `ll0 ? p1 : p0`. */
+FORCE_INLINE_TEMPLATE size_t
+ZSTD_resolveOffset(size_t* prevOffset0, size_t* prevOffset1, size_t* prevOffset2,
+                   size_t regularOffset, U32 ofBits, U32 ll0)
+{
+    U32 const isRegular = (ofBits != 0);
+    size_t const p0 = *prevOffset0, p1 = *prevOffset1, p2 = *prevOffset2;
+    size_t const repOffset = ZSTD_selectOffset(ll0, p1, p0);
+    size_t const offset = ZSTD_selectOffset(isRegular, regularOffset, repOffset);
+    *prevOffset2 = ZSTD_selectOffset(isRegular, p1, p2);
+    *prevOffset1 = ZSTD_selectOffset(isRegular | ll0, p0, p1);
+    *prevOffset0 = offset;
+    return offset;
+}
+
 /**
  * ZSTD_decodeSequence():
  * @p longOffsets : tells the decoder to reload more bit while decoding large offsets
@@ -1314,39 +1352,30 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
         assert(ofBits <= MaxOff);
         /* sequence */
         {   size_t offset;
-            if (ofBits > 1) {
+            if (LIKELY(ofBits != 1)) {
                 ZSTD_STATIC_ASSERT(ZSTD_lo_isLongOffset == 1);
                 ZSTD_STATIC_ASSERT(LONG_OFFSETS_MAX_EXTRA_BITS_32 == 5);
                 ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 > LONG_OFFSETS_MAX_EXTRA_BITS_32);
                 ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 - LONG_OFFSETS_MAX_EXTRA_BITS_32 >= MaxMLBits);
-                offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
-                prevOffset2 = prevOffset1;
-                prevOffset1 = prevOffset0;
-                prevOffset0 = offset;
+                offset = ofBase + ZSTD_readOffsetBits(&seqState->DStream, ofBits);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
+                offset = ZSTD_resolveOffset(&prevOffset0, &prevOffset1, &prevOffset2,
+                                            offset, ofBits, seq.litLength == 0);
             } else {
                 U32 const ll0 = (llDInfo->baseValue == 0);
-                if (LIKELY((ofBits == 0))) {
-                    if (ll0) {
-                        offset = prevOffset1;
-                        prevOffset1 = prevOffset0;
-                        prevOffset0 = offset;
-                    } else {
-                        offset = prevOffset0;
-                    }
-                } else {
-                    offset = ofBase + ll0 + BIT_readBitsFast(&seqState->DStream, 1);
-                    {   size_t temp = (offset == 1)   ? prevOffset1
-                                      : (offset == 3) ? prevOffset0 - 1
-                                      : (offset >= 2) ? prevOffset2
-                                      : prevOffset0;
-                        /* 0 is not valid: input corrupted => force offset to -1 =>
-                         * corruption detected at execSequence.
-                         */
-                        temp -= !temp;
-                        prevOffset2 = (offset == 1) ? prevOffset2 : prevOffset1;
-                        prevOffset1 = prevOffset0;
-                        prevOffset0 = offset = temp;
-            }   }   }
+                offset = ofBase + ll0 + BIT_readBitsFast(&seqState->DStream, 1);
+                {   size_t temp = (offset == 1)   ? prevOffset1
+                                  : (offset == 3) ? prevOffset0 - 1
+                                  : (offset >= 2) ? prevOffset2
+                                  : prevOffset0;
+                    /* 0 is not valid: input corrupted => force offset to -1 =>
+                     * corruption detected at execSequence.
+                     */
+                    temp -= !temp;
+                    prevOffset2 = (offset == 1) ? prevOffset2 : prevOffset1;
+                    prevOffset1 = prevOffset0;
+                    prevOffset0 = offset = temp;
+                }
+            }
             seq.offset = offset;
         }
 
@@ -1380,20 +1409,17 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
     const ZSTD_seqSymbol* const llDInfo = seqState->stateLL.statePtr;
     const ZSTD_seqSymbol* const mlDInfo = seqState->stateML.statePtr;
     const ZSTD_seqSymbol* const ofDInfo = seqState->stateOffb.statePtr;
-    seq.matchLength = mlDInfo->baseValue;
+    /* Defer `mlDInfo` / `llBits` reads past offset decoding to avoid spilling
+     * `DStream.bitContainer` on 16-GPR x86-64. */
     seq.litLength = llDInfo->baseValue;
     {   U32 const ofBase = ofDInfo->baseValue;
-        BYTE const llBits = llDInfo->nbAdditionalBits;
-        BYTE const mlBits = mlDInfo->nbAdditionalBits;
         BYTE const ofBits = ofDInfo->nbAdditionalBits;
-        BYTE const totalBits = llBits+mlBits+ofBits;
+        BYTE llBits, mlBits, totalBits;
 
-        assert(llBits <= MaxLLBits);
-        assert(mlBits <= MaxMLBits);
         assert(ofBits <= MaxOff);
         /* sequence */
         {   size_t offset;
-            if (ofBits > 1) {
+            if (LIKELY(ofBits != 1)) {
                 ZSTD_STATIC_ASSERT(ZSTD_lo_isLongOffset == 1);
                 ZSTD_STATIC_ASSERT(LONG_OFFSETS_MAX_EXTRA_BITS_32 == 5);
                 ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 > LONG_OFFSETS_MAX_EXTRA_BITS_32);
@@ -1407,28 +1433,29 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                     BIT_reloadDStream(&seqState->DStream);
                     offset += BIT_readBitsFast(&seqState->DStream, extraBits);
                 } else {
-                    offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
+                    offset = ofBase + ZSTD_readOffsetBits(&seqState->DStream, ofBits);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
                     if (MEM_32bits()) BIT_reloadDStream(&seqState->DStream);
                 }
-                seqState->prevOffset[2] = seqState->prevOffset[1];
-                seqState->prevOffset[1] = seqState->prevOffset[0];
-                seqState->prevOffset[0] = offset;
+                offset = ZSTD_resolveOffset(&seqState->prevOffset[0], &seqState->prevOffset[1],
+                                            &seqState->prevOffset[2], offset, ofBits, seq.litLength == 0);
             } else {
                 U32 const ll0 = (llDInfo->baseValue == 0);
-                if (LIKELY((ofBits == 0))) {
-                    offset = seqState->prevOffset[ll0];
-                    seqState->prevOffset[1] = seqState->prevOffset[!ll0];
-                    seqState->prevOffset[0] = offset;
-                } else {
-                    offset = ofBase + ll0 + BIT_readBitsFast(&seqState->DStream, 1);
-                    {   size_t temp = (offset==3) ? seqState->prevOffset[0] - 1 : seqState->prevOffset[offset];
-                        temp -= !temp; /* 0 is not valid: input corrupted => force offset to -1 => corruption detected at execSequence */
-                        if (offset != 1) seqState->prevOffset[2] = seqState->prevOffset[1];
-                        seqState->prevOffset[1] = seqState->prevOffset[0];
-                        seqState->prevOffset[0] = offset = temp;
-            }   }   }
+                offset = ofBase + ll0 + BIT_readBitsFast(&seqState->DStream, 1);
+                {   size_t temp = (offset==3) ? seqState->prevOffset[0] - 1 : seqState->prevOffset[offset];
+                    temp -= !temp; /* 0 is not valid: input corrupted => force offset to -1 => corruption detected at execSequence */
+                    if (offset != 1) seqState->prevOffset[2] = seqState->prevOffset[1];
+                    seqState->prevOffset[1] = seqState->prevOffset[0];
+                    seqState->prevOffset[0] = offset = temp;
+                }
+            }
             seq.offset = offset;
         }
+        seq.matchLength = mlDInfo->baseValue;
+        mlBits = mlDInfo->nbAdditionalBits;
+        llBits = llDInfo->nbAdditionalBits;
+        totalBits = llBits+mlBits+ofBits;
+        assert(llBits <= MaxLLBits);
+        assert(mlBits <= MaxMLBits);
 
         if (mlBits > 0)
             seq.matchLength += BIT_readBitsFast(&seqState->DStream, mlBits/*>0*/);
