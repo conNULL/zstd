@@ -1258,17 +1258,56 @@ ZSTD_updateFseStateWithDInfo(ZSTD_fseState* DStatePtr, BIT_DStream_t* bitD, U16 
 
 typedef enum { ZSTD_lo_isRegularOffset, ZSTD_lo_isLongOffset=1 } ZSTD_longOffset_e;
 
-/**
- * ZSTD_decodeSequence():
- * @p longOffsets : tells the decoder to reload more bit while decoding large offsets
- *                  only used in 32-bit mode
- * @return : Sequence (litL + matchL + offset)
- */
+/* Extracts `nbBits` bits (`0..MaxOff`) ending at `bitsConsumed`, where
+ * `negBitsConsumed` is `0U - bitsConsumed` (low 6 bits == `(64 - bitsConsumed) & 63`).
+ * Compiles to `shrx`+`bzhi` on x86-64 BMI2 and `lsr`+`bic` on AArch64 without `BIT_mask[]` loads. */
+FORCE_INLINE_TEMPLATE size_t
+ZSTD_extractBits64(BitContainerType bitContainer, U32 negBitsConsumed, U32 nbBits)
+{
+    U32 const regMask = (U32)(sizeof(bitContainer) * 8 - 1);
+    assert(nbBits < sizeof(bitContainer) * 8);
+    return (size_t)((bitContainer >> (negBitsConsumed & regMask)) &
+                    ((((BitContainerType)1) << nbBits) - 1));
+}
+
+/* Advances `DStatePtr->statePtr` for the next sequence from a 64-bit `bitContainer` snapshot. */
+FORCE_INLINE_TEMPLATE void
+ZSTD_updateFseState64(ZSTD_fseState* DStatePtr, BitContainerType bitContainer,
+                      U32 negBitsConsumed, const ZSTD_seqSymbol* dInfo)
+{
+    size_t const lowBits = ZSTD_extractBits64(bitContainer, negBitsConsumed, dInfo->nbBits);
+    DStatePtr->statePtr = DStatePtr->table + dInfo->nextState + lowBits;
+}
+
+/* Finishes a 64-bit snapshot sequence: updates all three FSE states and reloads `DStream` once. */
+FORCE_INLINE_TEMPLATE void
+ZSTD_finishSeqBits64(seqState_t* seqState,
+                     BitContainerType bitContainer, U32 negPos,
+                     const ZSTD_seqSymbol* llDInfo, const ZSTD_seqSymbol* mlDInfo,
+                     const ZSTD_seqSymbol* ofDInfo, int isLastSeq)
+{
+    if (LIKELY(!isLastSeq)) {
+        negPos -= llDInfo->nbBits;
+        ZSTD_updateFseState64(&seqState->stateLL, bitContainer, negPos, llDInfo);
+        negPos -= mlDInfo->nbBits;
+        ZSTD_updateFseState64(&seqState->stateML, bitContainer, negPos, mlDInfo);
+        negPos -= ofDInfo->nbBits;
+        ZSTD_updateFseState64(&seqState->stateOffb, bitContainer, negPos, ofDInfo);
+        seqState->DStream.bitsConsumed = 0U - negPos;
+        /* Use `BIT_reloadDStreamFast` first so its `UNLIKELY(ptr < limitPtr)` hint
+         * keeps the common reload straight-line without altering `BIT_reloadDStream`. */
+        if (UNLIKELY(seqState->DStream.bitsConsumed > sizeof(bitContainer) * 8 ||
+                     BIT_reloadDStreamFast(&seqState->DStream) == BIT_DStream_overflow))
+            BIT_reloadDStream(&seqState->DStream);
+    } else {
+        seqState->DStream.bitsConsumed = 0U - negPos;
+    }
+}
+
 FORCE_INLINE_TEMPLATE seq_t
-ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, const int isLastSeq)
+ZSTD_decodeSequence64(seqState_t* seqState, const int isLastSeq)
 {
     seq_t seq;
-#if defined(__aarch64__)
     size_t prevOffset0 = seqState->prevOffset[0];
     size_t prevOffset1 = seqState->prevOffset[1];
     size_t prevOffset2 = seqState->prevOffset[2];
@@ -1280,7 +1319,7 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
      * operations that cause performance drop. This can be avoided by using this
      * ZSTD_memcpy hack.
      */
-#  if defined(__GNUC__) && !defined(__clang__)
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
     ZSTD_seqSymbol llDInfoS, mlDInfoS, ofDInfoS;
     ZSTD_seqSymbol* const llDInfo = &llDInfoS;
     ZSTD_seqSymbol* const mlDInfo = &mlDInfoS;
@@ -1288,44 +1327,28 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
     ZSTD_memcpy(llDInfo, seqState->stateLL.statePtr, sizeof(ZSTD_seqSymbol));
     ZSTD_memcpy(mlDInfo, seqState->stateML.statePtr, sizeof(ZSTD_seqSymbol));
     ZSTD_memcpy(ofDInfo, seqState->stateOffb.statePtr, sizeof(ZSTD_seqSymbol));
-#  else
+#else
     const ZSTD_seqSymbol* const llDInfo = seqState->stateLL.statePtr;
     const ZSTD_seqSymbol* const mlDInfo = seqState->stateML.statePtr;
     const ZSTD_seqSymbol* const ofDInfo = seqState->stateOffb.statePtr;
-#  endif
-    (void)longOffsets;
-    seq.matchLength = mlDInfo->baseValue;
+#endif
     seq.litLength = llDInfo->baseValue;
     {   U32 const ofBase = ofDInfo->baseValue;
-        BYTE const llBits = llDInfo->nbAdditionalBits;
-        BYTE const mlBits = mlDInfo->nbAdditionalBits;
         BYTE const ofBits = ofDInfo->nbAdditionalBits;
-        BYTE const totalBits = llBits+mlBits+ofBits;
+        BitContainerType bitContainer = seqState->DStream.bitContainer;
+        U32 negPos = 0U - seqState->DStream.bitsConsumed;
 
-        U16 const llNext = llDInfo->nextState;
-        U16 const mlNext = mlDInfo->nextState;
-        U16 const ofNext = ofDInfo->nextState;
-        U32 const llnbBits = llDInfo->nbBits;
-        U32 const mlnbBits = mlDInfo->nbBits;
-        U32 const ofnbBits = ofDInfo->nbBits;
-
-        assert(llBits <= MaxLLBits);
-        assert(mlBits <= MaxMLBits);
         assert(ofBits <= MaxOff);
         /* sequence */
         {   size_t offset;
             if (ofBits > 1) {
-                ZSTD_STATIC_ASSERT(ZSTD_lo_isLongOffset == 1);
-                ZSTD_STATIC_ASSERT(LONG_OFFSETS_MAX_EXTRA_BITS_32 == 5);
-                ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 > LONG_OFFSETS_MAX_EXTRA_BITS_32);
-                ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 - LONG_OFFSETS_MAX_EXTRA_BITS_32 >= MaxMLBits);
-                offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
+                offset = ofBase + ZSTD_extractBits64(bitContainer, negPos - ofBits, ofBits);
                 prevOffset2 = prevOffset1;
                 prevOffset1 = prevOffset0;
                 prevOffset0 = offset;
             } else {
-                U32 const ll0 = (llDInfo->baseValue == 0);
-                if (LIKELY((ofBits == 0))) {
+                U32 const ll0 = (seq.litLength == 0);
+                if (LIKELY(ofBits == 0)) {
                     if (ll0) {
                         offset = prevOffset1;
                         prevOffset1 = prevOffset0;
@@ -1334,7 +1357,7 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                         offset = prevOffset0;
                     }
                 } else {
-                    offset = ofBase + ll0 + BIT_readBitsFast(&seqState->DStream, 1);
+                    offset = ofBase + ll0 + ZSTD_extractBits64(bitContainer, negPos - 1U, 1);
                     {   size_t temp = (offset == 1)   ? prevOffset1
                                       : (offset == 3) ? prevOffset0 - 1
                                       : (offset >= 2) ? prevOffset2
@@ -1347,36 +1370,50 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                         prevOffset1 = prevOffset0;
                         prevOffset0 = offset = temp;
             }   }   }
+            seqState->prevOffset[0] = prevOffset0;
+            seqState->prevOffset[1] = prevOffset1;
+            seqState->prevOffset[2] = prevOffset2;
+            negPos -= ofBits;
             seq.offset = offset;
         }
 
-        if (mlBits > 0)
-            seq.matchLength += BIT_readBitsFast(&seqState->DStream, mlBits/*>0*/);
-
-        if (UNLIKELY(totalBits >= STREAM_ACCUMULATOR_MIN_64-(LLFSELog+MLFSELog+OffFSELog)))
-            BIT_reloadDStream(&seqState->DStream);
-
-        /* Ensure there are enough bits to read the rest of data in 64-bit mode. */
-        ZSTD_STATIC_ASSERT(16+LLFSELog+MLFSELog+OffFSELog < STREAM_ACCUMULATOR_MIN_64);
-
-        if (llBits > 0)
-            seq.litLength += BIT_readBitsFast(&seqState->DStream, llBits/*>0*/);
+        seq.matchLength = mlDInfo->baseValue;
+        {   BYTE const mlBits = mlDInfo->nbAdditionalBits;
+            BYTE const llBits = llDInfo->nbAdditionalBits;
+            BYTE const totalBits = llBits + mlBits + ofBits;
+            assert(llBits <= MaxLLBits);
+            assert(mlBits <= MaxMLBits);
+            if (UNLIKELY(mlBits > 0)) {
+                negPos -= mlBits;
+                seq.matchLength += ZSTD_extractBits64(bitContainer, negPos, mlBits);
+            }
+            if (UNLIKELY(totalBits >= STREAM_ACCUMULATOR_MIN_64-(LLFSELog+MLFSELog+OffFSELog))) {
+                seqState->DStream.bitsConsumed = 0U - negPos;
+                BIT_reloadDStream(&seqState->DStream);
+                bitContainer = seqState->DStream.bitContainer;
+                negPos = 0U - seqState->DStream.bitsConsumed;
+            }
+            /* Ensure there are enough bits to read the rest of data in 64-bit mode. */
+            ZSTD_STATIC_ASSERT(16+LLFSELog+MLFSELog+OffFSELog < STREAM_ACCUMULATOR_MIN_64);
+            if (UNLIKELY(llBits > 0)) {
+                negPos -= llBits;
+                seq.litLength += ZSTD_extractBits64(bitContainer, negPos, llBits);
+            }
+        }
 
         DEBUGLOG(6, "seq: litL=%u, matchL=%u, offset=%u",
                     (U32)seq.litLength, (U32)seq.matchLength, (U32)seq.offset);
 
-        if (!isLastSeq) {
-            /* Don't update FSE state for last sequence. */
-            ZSTD_updateFseStateWithDInfo(&seqState->stateLL, &seqState->DStream, llNext, llnbBits);    /* <=  9 bits */
-            ZSTD_updateFseStateWithDInfo(&seqState->stateML, &seqState->DStream, mlNext, mlnbBits);    /* <=  9 bits */
-            ZSTD_updateFseStateWithDInfo(&seqState->stateOffb, &seqState->DStream, ofNext, ofnbBits);  /* <=  8 bits */
-            BIT_reloadDStream(&seqState->DStream);
-        }
+        ZSTD_finishSeqBits64(seqState, bitContainer, negPos,
+                             llDInfo, mlDInfo, ofDInfo, isLastSeq);
     }
-    seqState->prevOffset[0] = prevOffset0;
-    seqState->prevOffset[1] = prevOffset1;
-    seqState->prevOffset[2] = prevOffset2;
-#else   /* !defined(__aarch64__) */
+    return seq;
+}
+
+FORCE_INLINE_TEMPLATE seq_t
+ZSTD_decodeSequence32(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, const int isLastSeq)
+{
+    seq_t seq;
     size_t prevOffset0 = seqState->prevOffset[0];
     size_t prevOffset1 = seqState->prevOffset[1];
     size_t prevOffset2 = seqState->prevOffset[2];
@@ -1389,7 +1426,6 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
         BYTE const llBits = llDInfo->nbAdditionalBits;
         BYTE const mlBits = mlDInfo->nbAdditionalBits;
         BYTE const ofBits = ofDInfo->nbAdditionalBits;
-        BYTE const totalBits = llBits+mlBits+ofBits;
 
         assert(llBits <= MaxLLBits);
         assert(mlBits <= MaxMLBits);
@@ -1401,7 +1437,7 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                 ZSTD_STATIC_ASSERT(LONG_OFFSETS_MAX_EXTRA_BITS_32 == 5);
                 ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 > LONG_OFFSETS_MAX_EXTRA_BITS_32);
                 ZSTD_STATIC_ASSERT(STREAM_ACCUMULATOR_MIN_32 - LONG_OFFSETS_MAX_EXTRA_BITS_32 >= MaxMLBits);
-                if (MEM_32bits() && longOffsets && (ofBits >= STREAM_ACCUMULATOR_MIN_32)) {
+                if (longOffsets && (ofBits >= STREAM_ACCUMULATOR_MIN_32)) {
                     /* Always read extra bits, this keeps the logic simple,
                      * avoids branches, and avoids accidentally reading 0 bits.
                      */
@@ -1411,7 +1447,7 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                     offset += BIT_readBitsFast(&seqState->DStream, extraBits);
                 } else {
                     offset = ofBase + BIT_readBitsFast(&seqState->DStream, ofBits/*>0*/);   /* <=  (ZSTD_WINDOWLOG_MAX-1) bits */
-                    if (MEM_32bits()) BIT_reloadDStream(&seqState->DStream);
+                    BIT_reloadDStream(&seqState->DStream);
                 }
                 prevOffset2 = prevOffset1;
                 prevOffset1 = prevOffset0;
@@ -1443,18 +1479,13 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
         if (mlBits > 0)
             seq.matchLength += BIT_readBitsFast(&seqState->DStream, mlBits/*>0*/);
 
-        if (MEM_32bits() && (mlBits+llBits >= STREAM_ACCUMULATOR_MIN_32-LONG_OFFSETS_MAX_EXTRA_BITS_32))
+        if (mlBits+llBits >= STREAM_ACCUMULATOR_MIN_32-LONG_OFFSETS_MAX_EXTRA_BITS_32)
             BIT_reloadDStream(&seqState->DStream);
-        if (MEM_64bits() && UNLIKELY(totalBits >= STREAM_ACCUMULATOR_MIN_64-(LLFSELog+MLFSELog+OffFSELog)))
-            BIT_reloadDStream(&seqState->DStream);
-        /* Ensure there are enough bits to read the rest of data in 64-bit mode. */
-        ZSTD_STATIC_ASSERT(16+LLFSELog+MLFSELog+OffFSELog < STREAM_ACCUMULATOR_MIN_64);
 
         if (llBits > 0)
             seq.litLength += BIT_readBitsFast(&seqState->DStream, llBits/*>0*/);
 
-        if (MEM_32bits())
-            BIT_reloadDStream(&seqState->DStream);
+        BIT_reloadDStream(&seqState->DStream);
 
         DEBUGLOG(6, "seq: litL=%u, matchL=%u, offset=%u",
                     (U32)seq.litLength, (U32)seq.matchLength, (U32)seq.offset);
@@ -1465,7 +1496,7 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
                                          llDInfo->nextState, llDInfo->nbBits);    /* <=  9 bits */
             ZSTD_updateFseStateWithDInfo(&seqState->stateML, &seqState->DStream,
                                          mlDInfo->nextState, mlDInfo->nbBits);    /* <=  9 bits */
-            if (MEM_32bits()) BIT_reloadDStream(&seqState->DStream);    /* <= 18 bits */
+            BIT_reloadDStream(&seqState->DStream);    /* <= 18 bits */
             ZSTD_updateFseStateWithDInfo(&seqState->stateOffb, &seqState->DStream,
                                          ofDInfo->nextState, ofDInfo->nbBits);    /* <=  8 bits */
             BIT_reloadDStream(&seqState->DStream);
@@ -1474,9 +1505,23 @@ ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, c
     seqState->prevOffset[0] = prevOffset0;
     seqState->prevOffset[1] = prevOffset1;
     seqState->prevOffset[2] = prevOffset2;
-#endif  /* defined(__aarch64__) */
 
     return seq;
+}
+
+/**
+ * ZSTD_decodeSequence():
+ * @p longOffsets : tells the decoder to reload more bit while decoding large offsets
+ *                  only used in 32-bit mode
+ * @return : Sequence (litL + matchL + offset)
+ */
+FORCE_INLINE_TEMPLATE seq_t
+ZSTD_decodeSequence(seqState_t* seqState, const ZSTD_longOffset_e longOffsets, const int isLastSeq)
+{
+    if (MEM_64bits())
+        return ZSTD_decodeSequence64(seqState, isLastSeq);
+    else
+        return ZSTD_decodeSequence32(seqState, longOffsets, isLastSeq);
 }
 
 #if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && defined(FUZZING_ASSERT_VALID_SEQUENCE)
